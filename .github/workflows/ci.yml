@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: API tests (Node + MongoDB replica set)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Kolkata
+      CAMPUS_TIMEZONE: Asia/Kolkata
+      # Disposable database inside this job's container; the test harness refuses names not ending in _test.
+      MONGO_TEST_URI: mongodb://127.0.0.1:27017/intellireserve_test?replicaSet=rs0&directConnection=true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Start MongoDB 7 as a single-node replica set
+        run: |
+          docker run -d --name mongo -p 127.0.0.1:27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.runCommand({ping:1}).ok' && break; sleep 2; done
+          docker exec mongo mongosh --quiet --eval "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})"
+          for i in $(seq 1 30); do [ "$(docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary')" = "true" ] && break; sleep 2; done
+      - run: npm ci
+      - name: Unit, ranking and integration tests
+        run: npm run test:all
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=high
+
+  python:
+    name: Forecasting and assistant tests (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements-dev.txt
+            chat_api/requirements-dev.txt
+      - name: Forecasting service
+        run: |
+          python -m venv .venv-forecast
+          .venv-forecast/bin/pip install -q -r requirements-dev.txt
+          .venv-forecast/bin/python -m pytest ai/tests -q
+      - name: Assistant service
+        run: |
+          python -m venv .venv-chat
+          .venv-chat/bin/pip install -q -r chat_api/requirements-dev.txt
+          .venv-chat/bin/python -m pytest chat_api/tests -q
+      - name: Python dependency audit
+        run: |
+          python -m pip install -q pip-audit
+          pip-audit -r requirements.txt
+          pip-audit -r chat_api/requirements.txt

@@ -1,0 +1,38 @@
+{
+  "name": "intellireserve-backend",
+  "version": "1.0.0",
+  "author": "Mohammed Suhail Ahmed Khan",
+  "description": "IntelliReserve campus resource management API",
+  "main": "src/server.js",
+  "scripts": {
+    "test": "jest --runInBand",
+    "test:watch": "jest --watch",
+    "test:integration": "node --test --test-concurrency=1 \"tests/integration/*.test.js\"",
+    "test:ranking": "node --test tests/ranking.test.cjs",
+    "test:all": "npm test && npm run test:ranking && npm run test:integration",
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "start:ai": "python ai/routes/ai_routes.py",
+    "seed": "node seedResources.js",
+    "create:admin": "node src/scripts/createAdmin.js"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "connect-mongo": "^6.0.0",
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.3",
+    "express": "^5.2.1",
+    "express-session": "^1.19.0",
+    "mongoose": "^9.1.5"
+  },
+  "devDependencies": {
+    "expect": "^30.5.2",
+    "jest": "^30.2.0",
+    "nodemon": "^3.1.14",
+    "supertest": "^7.2.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

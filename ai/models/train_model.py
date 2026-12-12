@@ -1,0 +1,134 @@
+"""Train and evaluate the daily demand forecaster (Prophet) on the SYNTHETIC dataset.
+
+Steps
+  1. Chronological split: the last HOLDOUT_DAYS days are held out (never a
+     random split — that would leak future information into training).
+  2. Fit Prophet (weekly seasonality only: the data has one row per day, so a
+     "daily" seasonality is meaningless, and one year is too short to learn a
+     reliable yearly pattern) on the training part and forecast the holdout.
+  3. Compare against two simple baselines on the same holdout:
+       * seasonal naive — repeat the last observed week
+       * training mean  — predict the mean daily count
+     and report MAE and RMSE for all three.
+  4. Refit on all data and save the model as JSON (prophet.serialize, no
+     pickle) together with metadata: data source, date range, metrics and the
+     demand-level thresholds.
+
+Demand levels are relative to the training data: LOW below the 33rd percentile
+of daily totals, HIGH at or above the 80th percentile (the busiest 20 % of
+historical days), MEDIUM in between.
+
+Metrics on synthetic data only show how well the model recovers the rules that
+generated the data; they are NOT evidence of real-world accuracy.
+"""
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+INPUT_FILE = os.path.join(BASE, "prophet_dataset.csv")
+MODEL_DIR = os.environ.get("FORECAST_MODEL_DIR", BASE)
+HOLDOUT_DAYS = 56
+LOW_PERCENTILE = 33
+HIGH_PERCENTILE = 80
+
+
+def chronological_split(frame: pd.DataFrame, holdout_days: int = HOLDOUT_DAYS):
+    frame = frame.sort_values("ds").reset_index(drop=True)
+    if len(frame) <= holdout_days + 28:
+        raise ValueError(f"Need more than {holdout_days + 28} days of data for a {holdout_days}-day holdout")
+    return frame.iloc[:-holdout_days].copy(), frame.iloc[-holdout_days:].copy()
+
+
+def mae(actual, predicted) -> float:
+    return float(np.mean(np.abs(np.asarray(actual, float) - np.asarray(predicted, float))))
+
+
+def rmse(actual, predicted) -> float:
+    return float(np.sqrt(np.mean((np.asarray(actual, float) - np.asarray(predicted, float)) ** 2)))
+
+
+def seasonal_naive(train: pd.DataFrame, horizon: int, season: int = 7) -> np.ndarray:
+    last = train["y"].to_numpy()[-season:]
+    return np.resize(last, horizon).astype(float)
+
+
+def thresholds_from(y) -> dict:
+    y = np.asarray(y, float)
+    return {
+        "low_below": round(float(np.percentile(y, LOW_PERCENTILE)), 2),
+        "high_at_or_above": round(float(np.percentile(y, HIGH_PERCENTILE)), 2),
+        "method": f"LOW < P{LOW_PERCENTILE}, HIGH >= P{HIGH_PERCENTILE} of daily totals in the training data; otherwise MEDIUM",
+    }
+
+
+def make_prophet():
+    from prophet import Prophet  # imported lazily: slow import
+    return Prophet(daily_seasonality=False, weekly_seasonality=True, yearly_seasonality=False)
+
+
+def evaluate(frame: pd.DataFrame, holdout_days: int = HOLDOUT_DAYS, model_factory=make_prophet) -> dict:
+    train, test = chronological_split(frame, holdout_days)
+    model = model_factory()
+    model.fit(train[["ds", "y"]])
+    prophet_pred = model.predict(test[["ds"]])["yhat"].clip(lower=0).to_numpy()
+    naive_pred = seasonal_naive(train, len(test))
+    mean_pred = np.full(len(test), float(train["y"].mean()))
+    actual = test["y"].to_numpy()
+    return {
+        "holdout_days": holdout_days,
+        "train_range": [train["ds"].min().strftime("%Y-%m-%d"), train["ds"].max().strftime("%Y-%m-%d")],
+        "test_range": [test["ds"].min().strftime("%Y-%m-%d"), test["ds"].max().strftime("%Y-%m-%d")],
+        "prophet": {"mae": round(mae(actual, prophet_pred), 2), "rmse": round(rmse(actual, prophet_pred), 2)},
+        "seasonal_naive": {"mae": round(mae(actual, naive_pred), 2), "rmse": round(rmse(actual, naive_pred), 2)},
+        "training_mean": {"mae": round(mae(actual, mean_pred), 2), "rmse": round(rmse(actual, mean_pred), 2)},
+    }
+
+
+def train(input_file=INPUT_FILE, model_dir=MODEL_DIR, holdout_days=HOLDOUT_DAYS, model_factory=make_prophet):
+    from prophet.serialize import model_to_json
+
+    if not os.path.exists(input_file):
+        raise FileNotFoundError(f"{input_file} not found. Run ai/models/prepare_dataset.py first.")
+    frame = pd.read_csv(input_file, parse_dates=["ds"])
+    if frame.empty or not {"ds", "y"}.issubset(frame.columns):
+        raise ValueError("Invalid dataset format for Prophet (need ds,y columns).")
+
+    print("Evaluating on a chronological holdout ...")
+    evaluation = evaluate(frame, holdout_days, model_factory)
+    print("Fitting final model on all data ...")
+    model = model_factory()
+    model.fit(frame[["ds", "y"]])
+
+    os.makedirs(model_dir, exist_ok=True)
+    with open(os.path.join(model_dir, "prophet_model.json"), "w", encoding="utf-8") as f:
+        f.write(model_to_json(model))
+    metadata = {
+        "data_source": "synthetic",
+        "data_note": "Generated by ai/dataset/extract_bookings.py from hand-written rules; not real campus history.",
+        "granularity": "campus-wide total bookings per day (not per room, not per hour)",
+        "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "data_range": [frame["ds"].min().strftime("%Y-%m-%d"), frame["ds"].max().strftime("%Y-%m-%d")],
+        "rows": int(len(frame)),
+        "model": "Prophet(weekly_seasonality=True, daily_seasonality=False, yearly_seasonality=False)",
+        "thresholds": thresholds_from(frame["y"]),
+        "evaluation": evaluation,
+    }
+    with open(os.path.join(model_dir, "model_metadata.json"), "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+    print(json.dumps(metadata["evaluation"], indent=2))
+    print(f"Thresholds: {metadata['thresholds']}")
+    print(f"Saved model and metadata to {model_dir}")
+    return metadata
+
+
+if __name__ == "__main__":
+    try:
+        train()
+    except (FileNotFoundError, ValueError) as err:
+        print(f"Error: {err}", file=sys.stderr)
+        sys.exit(1)
